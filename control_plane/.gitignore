@@ -1,0 +1,9 @@
+.env
+jobs.db
+jobs.db-wal
+jobs.db-shm
+inputs/
+outputs/
+logs/
+*.pid
+__pycache__/

@@ -1,0 +1,33 @@
+services:
+  wan-gpu-worker:
+    build:
+      context: ..
+      dockerfile: gpu_worker/Dockerfile
+    container_name: wan22-ti2v-5b-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - WAN_CKPT_DIR=/models/Wan2.2-TI2V-5B
+      - WAN_AUTO_SYNC=1
+    volumes:
+      - wan_models:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # Optional Cloudflare Tunnel if you also run a direct ingress endpoint on port 8189
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN:-}
+
+volumes:
+  wan_models:

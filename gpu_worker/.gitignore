@@ -1,0 +1,5 @@
+.env
+jobs_tmp/
+__pycache__/
+*.mp4
+*.part
