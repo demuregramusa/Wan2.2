@@ -596,8 +596,12 @@ async def handle_get_job(req: web.Request) -> web.Response:
 
 
 async def handle_get_job_input(req: web.Request) -> web.Response:
-    _require_auth(req)
     job_id = req.match_info["job_id"]
+    sig = req.query.get("sig", "").strip()
+    if sig and API_TOKEN and hmac.compare_digest(sig, sign_job_input(job_id, API_TOKEN)):
+        pass
+    else:
+        _require_auth(req)
     with _db() as conn:
         row = conn.execute("SELECT image_path FROM jobs WHERE id = ?", (job_id,)).fetchone()
     if not row or not row["image_path"]:
