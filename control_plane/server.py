@@ -318,6 +318,7 @@ async def _run_serverless_job_bg(app: web.Application, job_id: str, provider: st
     try:
         written = await execute_serverless_job(
             app["http_client"],
+            job_id=job_id,
             provider=provider,
             prompt=row["prompt"],
             size=row["size"],
