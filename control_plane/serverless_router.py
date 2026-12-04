@@ -34,6 +34,22 @@ FAL_QUEUE_BASE = "https://queue.fal.run"
 MUAPI_BASE_URL = "https://api.muapi.ai"
 DEFAULT_MUAPI_T2V_MODEL = "wan2.2-text-to-video"
 DEFAULT_MUAPI_I2V_MODEL = "wan2.2-image-to-video"
+DEFAULT_MUAPI_LIPSYNC_IMG_MODEL = "ltx-2.3-lipsync"
+DEFAULT_MUAPI_LIPSYNC_VID_MODEL = "latentsync-video"
+
+MUAPI_MODEL_ALIASES: dict[str, tuple[str, str]] = {
+    "auto": (DEFAULT_MUAPI_T2V_MODEL, DEFAULT_MUAPI_I2V_MODEL),
+    "wan2.2": (DEFAULT_MUAPI_T2V_MODEL, DEFAULT_MUAPI_I2V_MODEL),
+    "wan2.2-ti2v-5b": (DEFAULT_MUAPI_T2V_MODEL, DEFAULT_MUAPI_I2V_MODEL),
+    "wan2.6": ("wan2.6-text-to-video", DEFAULT_MUAPI_I2V_MODEL),
+    "veo-3.1": ("veo3.1-text-to-video", "veo3.1-text-to-video"),
+    "veo-3.1-fast": ("veo3.1-fast-text-to-video", "veo3.1-fast-text-to-video"),
+    "kling": ("kling-v2.1-master-t2v", "kling-v2.1-master-t2v"),
+    "kling-v2.1": ("kling-v2.1-master-t2v", "kling-v2.1-master-t2v"),
+    "seedance": ("seedance-pro-t2v", "seedance-pro-t2v"),
+    "hailuo": ("minimax-hailuo-02-pro-t2v", "minimax-hailuo-02-pro-t2v"),
+    "runway": ("runway-text-to-video", "runway-text-to-video"),
+}
 
 RUNPOD_API_BASE = "https://api.runpod.ai/v2"
 
@@ -272,16 +288,17 @@ async def probe_serverless_health(session: aiohttp.ClientSession) -> dict[str, A
                 body = await resp.json(content_type=None) if resp.status == 200 else None
                 balance = float(body.get("balance", 0.0)) if isinstance(body, dict) else 0.0
                 key_valid = resp.status == 200
-                ready = key_valid and balance > 0.0
+                ready = key_valid
                 result = {
                     "configured": True,
                     "provider": "muapi",
                     "model": os.environ.get("MUAPI_WAN_T2V_MODEL", DEFAULT_MUAPI_T2V_MODEL),
                     "key_valid": key_valid,
                     "balance_usd": balance,
+                    "plan": "bronze" if balance <= 0.0 else "payg",
                     "ready": ready,
                     "http_status": resp.status,
-                    **({"detail": "Muapi balance is $0.00; add credits at https://muapi.ai/topup"} if key_valid and balance <= 0.0 else {}),
+                    **({"detail": "Muapi API key rejected."} if not key_valid else {}),
                 }
         elif provider == "fal":
             model = os.environ.get("FAL_WAN_T2V_MODEL", DEFAULT_FAL_T2V_MODEL).strip() or DEFAULT_FAL_T2V_MODEL
@@ -434,28 +451,62 @@ async def _run_muapi(
     image_path: Path | None,
     dest_path: Path,
     max_bytes: int,
+    requested_model: str | None = None,
+    audio_url: str | None = None,
+    source_video_url: str | None = None,
+    duration_sec: int | None = None,
 ) -> int:
     api_key = os.environ.get("MUAPI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("MUAPI_API_KEY is not configured.")
     base = os.environ.get("MUAPI_BASE_URL", MUAPI_BASE_URL).strip().rstrip("/")
     aspect = _aspect_from_size(size)
+    public_base = os.environ.get("WAN_PUBLIC_BASE_URL", "https://platform.demuregram.org/api/wan").rstrip("/")
+    secret = os.environ.get("WAN_API_TOKEN", "").strip()
+    sig = sign_job_input(job_id, secret) if secret else ""
 
-    payload: dict[str, Any] = {
-        "prompt": prompt,
-        "aspect_ratio": aspect,
-        "resolution": os.environ.get("MUAPI_WAN_RESOLUTION", "720p"),
-        "quality": os.environ.get("MUAPI_WAN_QUALITY", "high"),
-        "duration": int(os.environ.get("MUAPI_WAN_DURATION", "5")),
-    }
-    if image_path and image_path.is_file():
-        model = os.environ.get("MUAPI_WAN_I2V_MODEL", DEFAULT_MUAPI_I2V_MODEL).strip() or DEFAULT_MUAPI_I2V_MODEL
-        public_base = os.environ.get("WAN_PUBLIC_BASE_URL", "https://platform.demuregram.org/api/wan").rstrip("/")
-        secret = os.environ.get("WAN_API_TOKEN", "").strip()
-        sig = sign_job_input(job_id, secret) if secret else ""
-        payload["image_url"] = f"{public_base}/jobs/{job_id}/input?sig={sig}"
+    has_image = bool(image_path and image_path.is_file())
+    clean_audio = (audio_url or "").strip()
+    clean_source_vid = (source_video_url or "").strip()
+    norm_model = (requested_model or "").strip().lower()
+
+    if clean_audio and clean_source_vid:
+        model = DEFAULT_MUAPI_LIPSYNC_VID_MODEL
+        payload: dict[str, Any] = {
+            "video_url": clean_source_vid,
+            "audio_url": clean_audio,
+        }
+    elif clean_audio and has_image:
+        model = DEFAULT_MUAPI_LIPSYNC_IMG_MODEL
+        payload = {
+            "prompt": prompt,
+            "image_url": f"{public_base}/jobs/{job_id}/input?sig={sig}",
+            "audio_url": clean_audio,
+            "resolution": os.environ.get("MUAPI_WAN_RESOLUTION", "720p"),
+        }
     else:
-        model = os.environ.get("MUAPI_WAN_T2V_MODEL", DEFAULT_MUAPI_T2V_MODEL).strip() or DEFAULT_MUAPI_T2V_MODEL
+        resolved_pair = MUAPI_MODEL_ALIASES.get(norm_model)
+        if resolved_pair:
+            t2v_slug, i2v_slug = resolved_pair
+        elif norm_model and norm_model not in ("", "auto"):
+            t2v_slug, i2v_slug = norm_model, norm_model
+        else:
+            t2v_slug = os.environ.get("MUAPI_WAN_T2V_MODEL", DEFAULT_MUAPI_T2V_MODEL).strip() or DEFAULT_MUAPI_T2V_MODEL
+            i2v_slug = os.environ.get("MUAPI_WAN_I2V_MODEL", DEFAULT_MUAPI_I2V_MODEL).strip() or DEFAULT_MUAPI_I2V_MODEL
+
+        dur = duration_sec if duration_sec in (4, 5, 6, 8, 10) else int(os.environ.get("MUAPI_WAN_DURATION", "5"))
+        payload = {
+            "prompt": prompt,
+            "aspect_ratio": aspect,
+            "resolution": os.environ.get("MUAPI_WAN_RESOLUTION", "720p"),
+            "quality": os.environ.get("MUAPI_WAN_QUALITY", "high"),
+            "duration": dur,
+        }
+        if has_image:
+            model = i2v_slug
+            payload["image_url"] = f"{public_base}/jobs/{job_id}/input?sig={sig}"
+        else:
+            model = t2v_slug
 
     headers = {
         "Content-Type": "application/json",
@@ -710,6 +761,10 @@ async def execute_serverless_job(
     image_path: Path | None,
     dest_path: Path,
     max_bytes: int,
+    requested_model: str | None = None,
+    audio_url: str | None = None,
+    source_video_url: str | None = None,
+    duration_sec: int | None = None,
 ) -> int:
     if provider == "wan2gp":
         return await _run_wan2gp_mcp(
@@ -731,6 +786,10 @@ async def execute_serverless_job(
             image_path=image_path,
             dest_path=dest_path,
             max_bytes=max_bytes,
+            requested_model=requested_model,
+            audio_url=audio_url,
+            source_video_url=source_video_url,
+            duration_sec=duration_sec,
         )
     if provider == "fal":
         return await _run_fal(

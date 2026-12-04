@@ -129,6 +129,17 @@ def _init_db() -> None:
             );
             """
         )
+        existing_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()
+        }
+        for col, col_type in (
+            ("requested_model", "TEXT"),
+            ("audio_url", "TEXT"),
+            ("source_video_url", "TEXT"),
+            ("duration_sec", "INTEGER"),
+        ):
+            if col not in existing_cols:
+                conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {col_type}")
 
 
 def _extract_token(req: web.Request) -> str:
@@ -239,6 +250,11 @@ def _create_job_record(payload: dict[str, Any]) -> dict[str, Any]:
     sample_steps = int(raw_steps) if raw_steps is not None else None
     raw_seed = payload.get("seed")
     seed = int(raw_seed) if raw_seed is not None else None
+    raw_dur = payload.get("duration_sec") or payload.get("duration")
+    duration_sec = int(raw_dur) if raw_dur is not None else None
+    requested_model = str(payload.get("model") or "").strip() or None
+    audio_url = str(payload.get("audio_url") or "").strip() or None
+    source_video_url = str(payload.get("video_url") or payload.get("source_video_url") or "").strip() or None
     webhook_url = str(payload.get("webhook_url") or "").strip() or None
 
     raw_image = payload.get("image_b64") or payload.get("image")
@@ -267,15 +283,16 @@ def _create_job_record(payload: dict[str, Any]) -> dict[str, Any]:
         image_path = str(img_file)
         has_image = 1
 
-    mode = "i2v" if has_image else "t2v"
+    mode = "a2v" if audio_url else ("i2v" if has_image else "t2v")
     now = time.time()
     with _db() as conn:
         conn.execute(
             """
             INSERT INTO jobs (
                 id, status, mode, prompt, size, frame_num, sample_steps, seed,
-                has_image, image_path, webhook_url, created_at
-            ) VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                has_image, image_path, webhook_url, requested_model, audio_url,
+                source_video_url, duration_sec, created_at
+            ) VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job_id,
@@ -288,6 +305,10 @@ def _create_job_record(payload: dict[str, Any]) -> dict[str, Any]:
                 has_image,
                 image_path,
                 webhook_url,
+                requested_model,
+                audio_url,
+                source_video_url,
+                duration_sec,
                 now,
             ),
         )
@@ -298,7 +319,6 @@ def _create_job_record(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _run_serverless_job_bg(app: web.Application, job_id: str, provider: str) -> None:
-    worker_id = f"serverless-{provider}"
     now = time.time()
     with _db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -306,6 +326,8 @@ async def _run_serverless_job_bg(app: web.Application, job_id: str, provider: st
         if not row:
             conn.commit()
             return
+        req_model = row["requested_model"] if "requested_model" in row.keys() else None
+        worker_id = f"serverless-{provider}:{req_model}" if req_model else f"serverless-{provider}"
         conn.execute(
             "UPDATE jobs SET status = 'running', worker_id = ?, started_at = ? WHERE id = ?",
             (worker_id, now, job_id),
@@ -314,6 +336,10 @@ async def _run_serverless_job_bg(app: web.Application, job_id: str, provider: st
 
     out_path = OUTPUTS_DIR / f"{job_id}.mp4"
     img_path = Path(row["image_path"]) if row["image_path"] else None
+    req_model = row["requested_model"] if "requested_model" in row.keys() else None
+    aud_url = row["audio_url"] if "audio_url" in row.keys() else None
+    src_vid = row["source_video_url"] if "source_video_url" in row.keys() else None
+    dur_sec = row["duration_sec"] if "duration_sec" in row.keys() else None
 
     try:
         written = await execute_serverless_job(
@@ -327,6 +353,10 @@ async def _run_serverless_job_bg(app: web.Application, job_id: str, provider: st
             image_path=img_path,
             dest_path=out_path,
             max_bytes=MAX_UPLOAD_BYTES,
+            requested_model=req_model,
+            audio_url=aud_url,
+            source_video_url=src_vid,
+            duration_sec=dur_sec,
         )
         done_at = time.time()
         with _db() as conn:
