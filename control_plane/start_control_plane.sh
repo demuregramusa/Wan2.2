@@ -14,6 +14,13 @@ ENV_FILE="${SCRIPT_DIR}/.env"
 
 mkdir -p "${LOG_DIR}"
 
+if [[ -f "${HOME}/apps/platform/.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "${HOME}/apps/platform/.env"
+  set +a
+fi
+
 if [[ -f "${ENV_FILE}" ]]; then
   set -a
   # shellcheck disable=SC1091

@@ -25,7 +25,14 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 from aiohttp import web
+
+from serverless_router import (
+    configured_provider,
+    execute_serverless_job,
+    probe_serverless_health,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BASE_DIR.parent
@@ -290,7 +297,69 @@ def _create_job_record(payload: dict[str, Any]) -> dict[str, Any]:
     return _job_to_dict(row)
 
 
-async def handle_health(_req: web.Request) -> web.Response:
+async def _run_serverless_job_bg(app: web.Application, job_id: str, provider: str) -> None:
+    worker_id = f"serverless-{provider}"
+    now = time.time()
+    with _db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM jobs WHERE id = ? AND status = 'queued'", (job_id,)).fetchone()
+        if not row:
+            conn.commit()
+            return
+        conn.execute(
+            "UPDATE jobs SET status = 'running', worker_id = ?, started_at = ? WHERE id = ?",
+            (worker_id, now, job_id),
+        )
+        conn.commit()
+
+    out_path = OUTPUTS_DIR / f"{job_id}.mp4"
+    img_path = Path(row["image_path"]) if row["image_path"] else None
+
+    try:
+        written = await execute_serverless_job(
+            app["http_client"],
+            provider=provider,
+            prompt=row["prompt"],
+            size=row["size"],
+            frame_num=row["frame_num"],
+            seed=row["seed"],
+            image_path=img_path,
+            dest_path=out_path,
+            max_bytes=MAX_UPLOAD_BYTES,
+        )
+        done_at = time.time()
+        with _db() as conn:
+            conn.execute(
+                "UPDATE jobs SET status = 'completed', output_path = ?, output_bytes = ?, completed_at = ? WHERE id = ?",
+                (str(out_path), written, done_at, job_id),
+            )
+            updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        job_dict = _job_to_dict(updated)
+        if row["webhook_url"]:
+            asyncio.get_running_loop().run_in_executor(
+                None, _fire_webhook_bg, row["webhook_url"], {"event": "job.completed", "job": job_dict}
+            )
+    except Exception as exc:
+        err_msg = str(exc)[:2000]
+        done_at = time.time()
+        with _db() as conn:
+            conn.execute(
+                "UPDATE jobs SET status = 'failed', error = ?, completed_at = ? WHERE id = ?",
+                (err_msg, done_at, job_id),
+            )
+            updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        job_dict = _job_to_dict(updated)
+        if row["webhook_url"]:
+            asyncio.get_running_loop().run_in_executor(
+                None, _fire_webhook_bg, row["webhook_url"], {"event": "job.failed", "job": job_dict}
+            )
+    finally:
+        waiter = _job_waiters.get(job_id)
+        if waiter:
+            waiter.set()
+
+
+async def handle_health(req: web.Request) -> web.Response:
     manifest = _scan_weights_manifest()
     with _db() as conn:
         workers = _active_workers(conn)
@@ -298,20 +367,32 @@ async def handle_health(_req: web.Request) -> web.Response:
             r["status"]: r["cnt"]
             for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM jobs GROUP BY status").fetchall()
         }
+    serverless = await probe_serverless_health(req.app["http_client"])
+    has_dedicated = len(workers) > 0
+    has_serverless = bool(serverless.get("ready"))
+    backend = (
+        "dedicated-gpu"
+        if has_dedicated
+        else f"serverless-{serverless['provider']}"
+        if has_serverless
+        else "offline"
+    )
     return web.json_response(
         {
             "ok": True,
             "service": "wan2.2-control-plane",
             "inference_local": False,
+            "backend": backend,
             "rss_mb": _rss_mb(),
             "ckpt_dir": manifest["ckpt_dir"],
             "ckpt_ready": manifest["ready"],
             "ckpt_file_count": manifest["file_count"],
             "ckpt_total_bytes": manifest["total_bytes"],
             "ckpt_total_gb": manifest["total_gb"],
-            "worker_online": len(workers) > 0,
-            "worker_count": len(workers),
+            "worker_online": has_dedicated or has_serverless,
+            "worker_count": len(workers) + (1 if has_serverless else 0),
             "workers": workers,
+            "serverless": serverless,
             "queue": {
                 "queued": counts.get("queued", 0),
                 "running": counts.get("running", 0),
@@ -340,11 +421,19 @@ async def handle_create_job(req: web.Request) -> web.Response:
     job = _create_job_record(payload)
     with _db() as conn:
         workers = _active_workers(conn)
+
+    serverless_provider = configured_provider()
+    dispatched_serverless = False
+    if not workers and serverless_provider:
+        asyncio.create_task(_run_serverless_job_bg(req.app, job["id"], serverless_provider))
+        dispatched_serverless = True
+
     return web.json_response(
         {
             "ok": True,
             "job": job,
-            "worker_online": len(workers) > 0,
+            "worker_online": len(workers) > 0 or dispatched_serverless,
+            "backend": "dedicated-gpu" if workers else (f"serverless-{serverless_provider}" if dispatched_serverless else "queued"),
             "status_url": f"/api/wan/jobs/{job['id']}",
         },
         status=202,
@@ -373,16 +462,17 @@ async def handle_generate_sync(req: web.Request) -> web.Response:
 
     with _db() as conn:
         workers_now = _active_workers(conn)
+    serverless_provider = configured_provider()
 
-    if not workers_now and not keep_queued:
+    if not workers_now and not serverless_provider and not keep_queued:
         # Brief wait only if caller wants offline grace, otherwise fail fast so ChatDPI
         # doesn't stall interactive browser requests for 120+ seconds when GPU worker is off.
         if offline_grace_sec <= 0:
             return web.json_response(
                 {
                     "error": (
-                        "Wan2.2-TI2V-5B weights (33 GB) are ready on cloud.mysrver.top, "
-                        "but no GPU worker (>= 24 GB VRAM) is currently connected."
+                        "Wan2.2-TI2V-5B control plane is online, but no dedicated GPU worker "
+                        "or serverless key (FAL_KEY / RUNPOD_API_KEY) is configured."
                     ),
                     "code": "gpu_worker_offline",
                     "worker_online": False,
@@ -396,7 +486,9 @@ async def handle_generate_sync(req: web.Request) -> web.Response:
     _job_waiters[job_id] = waiter
 
     try:
-        if not workers_now:
+        if not workers_now and serverless_provider:
+            asyncio.create_task(_run_serverless_job_bg(req.app, job_id, serverless_provider))
+        elif not workers_now:
             # Give a worker up to offline_grace_sec to claim before failing fast
             try:
                 await asyncio.wait_for(waiter.wait(), timeout=min(offline_grace_sec, 5.0))
@@ -406,14 +498,13 @@ async def handle_generate_sync(req: web.Request) -> web.Response:
                     if row and row["status"] == "queued" and not keep_queued:
                         conn.execute(
                             "UPDATE jobs SET status = 'failed', error = ?, completed_at = ? WHERE id = ? AND status = 'queued'",
-                            ("No active GPU worker connected.", time.time(), job_id),
+                            ("No active GPU worker or serverless GPU key configured.", time.time(), job_id),
                         )
                         return web.json_response(
                             {
                                 "error": (
-                                    "Wan2.2-TI2V-5B weights (33 GB) are ready on cloud.mysrver.top, "
-                                    "but no GPU worker (>= 24 GB VRAM) is currently connected. "
-                                    "Start gpu_worker/worker.py on an NVIDIA GPU machine or POST /api/wan/jobs to queue asynchronously."
+                                    "Wan2.2-TI2V-5B control plane is online, but no dedicated GPU worker "
+                                    "is connected and neither FAL_KEY nor RUNPOD_API_KEY is configured."
                                 ),
                                 "code": "gpu_worker_offline",
                                 "worker_online": False,
@@ -837,9 +928,21 @@ async def handle_weights_sha256(req: web.Request) -> web.Response:
     return web.json_response({"relpath": relpath, "size": fpath.stat().st_size, "sha256": digest})
 
 
+async def _on_startup(app: web.Application) -> None:
+    app["http_client"] = aiohttp.ClientSession()
+
+
+async def _on_cleanup(app: web.Application) -> None:
+    client = app.get("http_client")
+    if client is not None:
+        await client.close()
+
+
 def build_app() -> web.Application:
     _init_db()
     app = web.Application(client_max_size=MAX_UPLOAD_BYTES)
+    app.on_startup.append(_on_startup)
+    app.on_cleanup.append(_on_cleanup)
     app.router.add_get("/health", handle_health)
     app.router.add_post("/generate", handle_generate_sync)
     app.router.add_post("/jobs", handle_create_job)
