@@ -263,19 +263,25 @@ async def probe_serverless_health(session: aiohttp.ClientSession) -> dict[str, A
         elif provider == "muapi":
             api_key = os.environ.get("MUAPI_API_KEY", "").strip()
             base = os.environ.get("MUAPI_BASE_URL", MUAPI_BASE_URL).strip().rstrip("/")
-            url = f"{base}/api/v1/predictions/00000000-0000-0000-0000-000000000000/result"
+            url = f"{base}/api/v1/account/balance"
             async with session.get(
                 url,
                 headers={"x-api-key": api_key, "Content-Type": "application/json"},
                 timeout=aiohttp.ClientTimeout(total=8),
             ) as resp:
-                ok = resp.status not in (401, 403) and resp.status < 500
+                body = await resp.json(content_type=None) if resp.status == 200 else None
+                balance = float(body.get("balance", 0.0)) if isinstance(body, dict) else 0.0
+                key_valid = resp.status == 200
+                ready = key_valid and balance > 0.0
                 result = {
                     "configured": True,
                     "provider": "muapi",
                     "model": os.environ.get("MUAPI_WAN_T2V_MODEL", DEFAULT_MUAPI_T2V_MODEL),
-                    "ready": ok,
+                    "key_valid": key_valid,
+                    "balance_usd": balance,
+                    "ready": ready,
                     "http_status": resp.status,
+                    **({"detail": "Muapi balance is $0.00; add credits at https://muapi.ai/topup"} if key_valid and balance <= 0.0 else {}),
                 }
         elif provider == "fal":
             model = os.environ.get("FAL_WAN_T2V_MODEL", DEFAULT_FAL_T2V_MODEL).strip() or DEFAULT_FAL_T2V_MODEL
